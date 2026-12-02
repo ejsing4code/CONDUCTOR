@@ -69,6 +69,7 @@ import time
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 import load_gen_assignment as lg
+import powerfactory_load_flow as pf_flow
 import rsa_engine as rs
 import relaxation as rx
 import investigation as inv
@@ -1552,9 +1553,10 @@ class ContingencyRequest(_TimeseriesRequest):
 
     Attributes
     element_type : str
-        Either ``"line"`` or ``"trafo"``. Anything else will return HTTP 400.
+        ``"line"`` or ``"trafo"`` on standard networks. Nominal PowerFactory
+        studies accept ``"line"``, ``"gen"`` and ``"sgen"``.
     element_index : int
-        Row index in ``net.line`` or ``net.trafo`` to take out of service.
+        Row index in the selected network table to take out of service.
     load_scaling_factor : float
         Same semantics as :class:`GridRequest`.
     vm_upper_pu : float
@@ -2563,6 +2565,13 @@ def _lifespan_from_uploaded(sentinel: dict) -> bool:
         print(f"[lifespan] Could not parse uploaded network: {exc} — falling back.")
         return False
 
+    try:
+        load_flow_solver = pf_flow.solver_name(net)
+    except ValueError as exc:
+        print(f"[lifespan] Invalid PowerFactory load-flow metadata: {exc} — falling back.")
+        return False
+    limit_aware = load_flow_solver == pf_flow.LIMIT_AWARE_SOLVER
+
     # Restore the same tap policy selected at upload time.
     tap_policy = sentinel.get("tap_policy", "current")
     try:
@@ -2570,19 +2579,28 @@ def _lifespan_from_uploaded(sentinel: dict) -> bool:
     except ValueError:
         print(f"[lifespan] Invalid tap_policy in sentinel ({tap_policy!r}) — using 'current'.")
         tap_policy = "current"
+    if limit_aware:
+        tap_policy = "current"
     _apply_tap_policy(net, tap_policy, context="lifespan")
 
     # gen→sgen conversion.
-    if sentinel.get("convert_gen_to_sgen", True) and len(net.gen) > 0:
+    if not limit_aware and sentinel.get("convert_gen_to_sgen", True) and len(net.gen) > 0:
         net, created_names, kept_condensers = nl.gen_to_sgen(net)
         if created_names or kept_condensers:
             print(f"[lifespan] gen→sgen: created={created_names}, kept={kept_condensers}")
     nl.keep_own_units(net)
 
     try:
-        pp.runpp(net, algorithm="nr", calculate_voltage_angles=True)
+        if limit_aware:
+            # Validate the solve on a copy. Later studies start from the imported controls and taps.
+            pf_flow.solve_limit_aware(net)
+        else:
+            pp.runpp(net, algorithm="nr", calculate_voltage_angles=True)
         print("[lifespan] Uploaded network power flow converged.")
     except Exception as exc:
+        if limit_aware:
+            print(f"[lifespan] PowerFactory nominal power flow failed: {exc} — falling back.")
+            return False
         print(f"[lifespan] Power flow failed (non-fatal): {exc}")
 
     print("[lifespan] Generating synthetic timeseries for uploaded network...")
@@ -2594,11 +2612,13 @@ def _lifespan_from_uploaded(sentinel: dict) -> bool:
     initial_meas = measurements[timestamps[0]]
     subs = get_substation_names(net)
     substations.extend(subs)
-    net, _ = lg.assign_load_values_from_measurements(net, initial_meas, subs)
-    net, _ = lg.assign_generators_values_from_measurements(net, initial_meas, subs)
+    if not limit_aware:
+        net, _ = lg.assign_load_values_from_measurements(net, initial_meas, subs)
+        net, _ = lg.assign_generators_values_from_measurements(net, initial_meas, subs)
 
     grid_profile = sentinel.get("grid_profile", {})
     grid_profile["tap_policy"] = tap_policy
+    grid_profile["load_flow_solver"] = load_flow_solver
     # Re-extract vm limits from the live net in case the sentinel was written
     # before the vm-limit extraction fix was in place.
     _vm_lower, _vm_upper = _extract_vm_limits(net)
@@ -3300,6 +3320,7 @@ async def get_grid_constants_endpoint():
         "description": profile.get("description", ""),
         "voltage_level_kv": profile.get("voltage_level_kv", 0.0),
         "load_scaling_max": profile.get("load_scaling_max", 4.0),
+        "load_flow_solver": profile.get("load_flow_solver", pf_flow.STANDARD_SOLVER),
         # Network proposals, so the agent knows what it can study.
         "proposals": [{"id": pid, "edits": list(p["summary"]["edits"])}
                       for pid, p in (app_data.get("proposals") or {}).items()],
@@ -4256,19 +4277,16 @@ async def upload_network(
                 net = from_ucte(probe_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not parse {ext} file: {exc}")
-    stored_path = _persist_uploaded_bytes(
-        SYSTEMS_DIR,
-        file.filename,
-        content,
-        "uploaded_system",
-        ext,
-    )
-
     try:
         tap_policy_norm = _normalize_tap_policy(tap_policy)
+        load_flow_solver = pf_flow.solver_name(net)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    limit_aware = load_flow_solver == pf_flow.LIMIT_AWARE_SOLVER
+    if limit_aware:
+        tap_policy_norm = "current"
+        convert_gen_to_sgen = False
     _apply_tap_policy(net, tap_policy_norm, context="upload")
 
     # Optionally convert net.gen (PV-bus) → net.sgen for OPF/flexibility tools.
@@ -4293,11 +4311,17 @@ async def upload_network(
             gen_conversion_note = " " + " ".join(parts)
             print(f"[upload] gen→sgen conversion: {created_names}, kept condensers: {kept_condensers}")
 
-    # Run NR power flow to initialise operating point (non-fatal if it fails).
+    # A tagged export must solve with its own method before it is accepted.
     try:
-        pp.runpp(net, algorithm="nr", calculate_voltage_angles=True)
-    except Exception:
-        pass
+        if limit_aware:
+            pf_flow.solve_limit_aware(net)
+        else:
+            pp.runpp(net, algorithm="nr", calculate_voltage_angles=True)
+    except Exception as exc:
+        if limit_aware:
+            raise HTTPException(status_code=422, detail=f"PowerFactory nominal load flow failed: {exc}") from exc
+
+    stored_path = _persist_uploaded_bytes(SYSTEMS_DIR, file.filename, content, "uploaded_system", ext)
 
     # bus_name_map for the response; handles empty strings from MATPOWER networks.
     bus_name_map = {
@@ -4362,6 +4386,7 @@ async def upload_network(
         "profile_name": "uploaded_system",
         "source": ext.lstrip("."),
         "tap_policy": tap_policy_norm,
+        "load_flow_solver": load_flow_solver,
         "measurement_source": "synthetic",
         "vm_lower": _vm_lower,
         "vm_upper": _vm_upper,
@@ -4437,7 +4462,9 @@ async def upload_network(
         "bus_names": bus_names,
         "active_bus_names": active_bus_names,
         "stored_path": stored_path,
-        "note": f"Network loaded.{gen_conversion_note}{ybus_note}",
+        "note": ("Network loaded with the PowerFactory limit-aware solver."
+                 if limit_aware else "Network loaded.") + gen_conversion_note + ybus_note,
+        "load_flow_solver": load_flow_solver,
         "restored": {"proposals": _restore_proposals_after_upload()},
         "n_sgens": len(net.sgen),
         "n_gens_remaining": len(net.gen),
@@ -4592,8 +4619,12 @@ async def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
     net_copy = copy.deepcopy(_net_for(request))
     net_copy, _ = _assign_tick(net_copy, meas_df, current_ts, _dataset_of(request))
     pg_max = _pg_max_for(request, net_copy)
+    load_flow_solver = pf_flow.solver_name(net_copy) if current_ts == nom.NOMINAL else pf_flow.STANDARD_SOLVER
     try:
-        pp.runpp(net_copy)
+        if load_flow_solver == pf_flow.LIMIT_AWARE_SOLVER:
+            net_copy = pf_flow.solve_limit_aware(net_copy)
+        else:
+            pp.runpp(net_copy)
         solved = bool(net_copy.converged)
     except Exception:  # noqa: BLE001 — reported as unknown below
         solved = False
@@ -4613,9 +4644,13 @@ async def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
     # bus of the same name at all. The bus is known here; reporting it removes
     # the guess.
     generators = []
+    if load_flow_solver == pf_flow.LIMIT_AWARE_SOLVER:
+        outage_assets, _ = _powerfactory_outage_candidates(net_copy)
+    else:
+        outage_assets = None
     if not net_copy.sgen.empty:
         key_col = "substation_name" if "substation_name" in net_copy.sgen.columns else "name"
-        for _, row in net_copy.sgen.iterrows():
+        for gen_idx, row in net_copy.sgen.iterrows():
             bus_id = int(row["bus"])
             name = str(row.get(key_col) or "").strip() or f"Bus_{bus_id}"
             on = bool(row.get("in_service", True))
@@ -4628,6 +4663,8 @@ async def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
                 "Qg_mvar": (_safe_float(row.get("q_mvar") or 0.0) or 0.0) if on else 0.0,
                 "Pg_max_mw": _safe_float(pg_max[name]) if name in pg_max else None,
                 "Pg_min_mw": 0.0,
+                **({"element_type": "sgen", "element_index": int(gen_idx),
+                    "n1_eligible": ("sgen", int(gen_idx)) in outage_assets} if outage_assets is not None else {}),
                 **({} if on else {"in_service": False}),
             })
     if not net_copy.gen.empty:
@@ -4647,6 +4684,8 @@ async def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
                 "vm_setpoint_pu": _safe_float(row.get("vm_pu")),
                 "Pg_max_mw": _safe_float(row.get("max_p_mw") or 0.0) or 0.0,
                 "Pg_min_mw": _safe_float(row.get("min_p_mw") or 0.0) or 0.0,
+                **({"element_type": "gen", "element_index": int(gen_idx),
+                    "n1_eligible": ("gen", int(gen_idx)) in outage_assets} if outage_assets is not None else {}),
             })
 
     # --- Loads: read from assigned p_mw / q_mvar columns directly ---
@@ -4700,6 +4739,7 @@ async def network_snapshot(request: _TimeseriesRequest = _TimeseriesRequest()):
             "total_losses_mw": losses,
         },
         "power_flow_converged": solved,
+        "load_flow_solver": load_flow_solver,
         **({} if solved else {"note": "The power flow did not converge: reactive output of "
                                       "voltage-controlled units, the external grid's reactive "
                                       "exchange and the losses are unknown; import is load minus "
@@ -5025,13 +5065,21 @@ def _run_rsa_snapshot(timestamp: str, request: GridRequest, applied: tuple | Non
     net_copy, pg_max = _prepared_net(timestamp, request, applied)
 
     _vlo, _vhi, _mll, _mtl = _effective_thresholds(request)
-    net_calculated, df_results_rsa = rs.real_time_security_assessment(
-        net_copy, timestamp,
-        vm_lower=_vlo,
-        vm_upper=_vhi,
-        max_line_loading_pct=_mll,
-        max_trafo_loading_pct=_mtl,
-    )
+    load_flow_solver = pf_flow.solver_name(net_copy) if timestamp == nom.NOMINAL else pf_flow.STANDARD_SOLVER
+    solver_options = {"solve": pf_flow.solve_limit_aware} if load_flow_solver == pf_flow.LIMIT_AWARE_SOLVER else {}
+    try:
+        net_calculated, df_results_rsa = rs.real_time_security_assessment(
+            net_copy, timestamp,
+            vm_lower=_vlo,
+            vm_upper=_vhi,
+            max_line_loading_pct=_mll,
+            max_trafo_loading_pct=_mtl,
+            **solver_options,
+        )
+    except (RuntimeError, ValueError) as exc:
+        if not solver_options:
+            raise
+        raise HTTPException(status_code=503, detail=f"PowerFactory nominal load flow failed: {exc}") from exc
 
     # Guard against serialization crash when power flow did not converge.
     # pandapower leaves NaN values in res_bus after a failed run; json.dumps
@@ -5158,6 +5206,7 @@ def _run_rsa_snapshot(timestamp: str, request: GridRequest, applied: tuple | Non
         "secure": len(violations_json) == 0,
         "converged": True,
         "violations": violations_json, "all_voltages": all_voltages,
+        "load_flow_solver": load_flow_solver,
         "all_line_loading": all_line_loading, "all_trafo_loading": all_trafo_loading,
         "gen_dispatch": gen_dispatch,
         "total_load_mw": total_load_mw,
@@ -6691,6 +6740,20 @@ async def element_timeseries_scan(request: ElementTimeseriesRequest):
     }
 
 
+def _powerfactory_outage_candidates(net) -> tuple[dict, list]:
+    generators, pending = pf_flow.generator_outages(net)
+    candidates = {("line", int(idx)): _line_display_name(net, int(idx)) for idx in net.line.index}
+    candidates.update(generators)
+    live_buses = net.bus.index[net.bus.in_service.astype(bool)]
+    live = {}
+    for (kind, idx), name in candidates.items():
+        row = net[kind].loc[idx]
+        ends = (row.from_bus, row.to_bus) if kind == "line" else (row.bus,)
+        if row.in_service and all(bus in live_buses for bus in ends):
+            live[kind, idx] = name
+    return live, pending
+
+
 def _supply_lost(net, element_type: str, element_index: int) -> dict:
     """Which buses the outage leaves without a path to a source.
 
@@ -6736,19 +6799,12 @@ def _supply_lost(net, element_type: str, element_index: int) -> dict:
 async def simulate_contingency(request: ContingencyRequest):
     """Single-element N-1 outage simulation *without* corrective action.
 
-    Takes one specific line or transformer out of service, runs the
-    power flow, and reports whatever violations appear. Used by the
-    *"Simulate Single Outage"* button in the UI.
-
-    For the full sweep across every line + transformer, use
-    ``/api/contingency/simulate_all`` instead — it is ~40× cheaper
-    than calling this endpoint in a loop.
+    Simulates a line or transformer on standard networks, or a line or
+    generator on an eligible PowerFactory export at Nominal point.
 
     No optimization is performed — see ``/api/contingency/optimize`` for
     the cure-the-blackout variant.
     """
-    _check_outage_element(request.element_type, request.element_index, _net_for(request))
-
     applied = None
     if request.option:
         # The outage with a corrective option applied: at its moment, or held to a later one.
@@ -6756,6 +6812,9 @@ async def simulate_contingency(request: ContingencyRequest):
         applied = (stored, option, held)
     current_ts = _resolve_tick(request.data_source, request.timestamp)
     net_copy = copy.deepcopy(_net_for(request))
+    limit_aware = current_ts == nom.NOMINAL and pf_flow.solver_name(net_copy) == pf_flow.LIMIT_AWARE_SOLVER
+    if not limit_aware:
+        _check_outage_element(request.element_type, request.element_index, net_copy)
     measurement_prod_cons = prepare_measurement_df(_lookup_measurement_df(current_ts, request.data_source))
 
     net_copy, _ = _assign_tick(net_copy, measurement_prod_cons, current_ts, _dataset_of(request))
@@ -6766,23 +6825,38 @@ async def simulate_contingency(request: ContingencyRequest):
     def echoed(result: dict) -> dict:
         return {**result, "option": _option_echo(applied[0], applied[1], current_ts, applied[2])} if applied else result
 
-    if request.element_type == "line":
-        net_copy.line.at[request.element_index, "in_service"] = False
-    elif request.element_type == "trafo":
-        net_copy.trafo.at[request.element_index, "in_service"] = False
+    outage = (request.element_type, request.element_index)
+    if limit_aware:
+        candidates, _ = _powerfactory_outage_candidates(net_copy)
+        if outage not in candidates:
+            raise HTTPException(status_code=400, detail=(
+                "Nominal PowerFactory contingencies require an eligible in-service line, gen, or sgen. "
+                "Use the nominal network snapshot to find generator outage indices."
+            ))
+    net_copy[outage[0]].at[outage[1], "in_service"] = False
+    solver_options = {"solve": pf_flow.solve_limit_aware} if limit_aware else {}
+    supply = _supply_lost(net_copy, *outage)
+    results_context = {"load_flow_solver": pf_flow.LIMIT_AWARE_SOLVER,
+                       "outage_name": candidates[outage]} if limit_aware else {}
+    solve_error = None
 
     try:
         # The screen's tolerance (solver precision), so one outage reads the same here and in the screen.
-        df_results_ca, _ = ca.contingency_assessment_single(
+        df_results_ca, solved_net = ca.contingency_assessment_single(
             net_copy, request.element_type, request.element_index, current_ts,
             vm_lower=request.vm_lower_pu - _SCREEN_VM_TOL,
             vm_upper=request.vm_upper_pu + _SCREEN_VM_TOL,
             max_line_loading_pct=request.max_line_loading_pct + _SCREEN_LOADING_TOL,
             max_trafo_loading_pct=request.max_trafo_loading_pct + _SCREEN_LOADING_TOL,
+            **solver_options,
         )
+    except (RuntimeError, ValueError) as exc:
+        if not limit_aware:
+            raise HTTPException(status_code=500, detail=f"Failed: {exc}") from exc
+        solve_error = str(exc)
+        solved_net, df_results_ca = None, pd.DataFrame()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed: {str(e)}")
-    supply = _supply_lost(net_copy, request.element_type, request.element_index)
     # Load cut off is not a limit violation, but the outage is not secure.
     cuts_load = (supply.get("unsupplied_load_mw") or 0.0) > 1e-6
 
@@ -6791,23 +6865,26 @@ async def simulate_contingency(request: ContingencyRequest):
     # The engine returns an empty violation table when the post-outage power
     # flow does not converge, which this endpoint used to report as secure —
     # an outage that collapses the system, presented as harmless.
-    if not getattr(net_copy, "converged", True):
+    if solved_net is None or not getattr(solved_net, "converged", True):
         return echoed({"timestamp": current_ts, "system_secure": False, "converged": False,
                 "total_violations": None, "violations": [],
-                "message": "The power flow did not converge after this outage — the "
-                           "system has no stable operating point without this element. "
-                           "Treat it as insecure.",
+                "message": "The power flow did not converge after this outage. Treat it as insecure.",
+                **({"solve_error": solve_error} if solve_error else {}),
                 "data_source": _dataset_label(request),
                 "thresholds_used": _thresholds_used(request),
+                **results_context,
                 **supply})
 
+    if limit_aware:
+        results_context["powerfactory_slack_result"] = solved_net.get("powerfactory_slack_result")
     if df_results_ca.empty:
-        return echoed({"timestamp": current_ts, "system_secure": not cuts_load, "total_violations": 0,
+        return echoed({"timestamp": current_ts, "system_secure": not cuts_load, "total_violations": 0, "converged": True,
                 "violations": [],
                 **({"message": f"No limit breaks, but the outage cuts off {supply['unsupplied_load_mw']:g} MW of "
                                "load: not secure."} if cuts_load else {}),
                 "data_source": _dataset_label(request),
                 "thresholds_used": _thresholds_used(request),
+                **results_context,
                 **supply})
 
     element_names = []
@@ -6828,10 +6905,11 @@ async def simulate_contingency(request: ContingencyRequest):
 
     # Placeholder: publish_ca_results(df_results_ca, current_ts, topic="topic6913"...)
 
-    return echoed({"timestamp": current_ts, "system_secure": False, "total_violations": len(df_results_ca),
+    return echoed({"timestamp": current_ts, "system_secure": False, "total_violations": len(df_results_ca), "converged": True,
             "violations": df_results_ca.to_dict(orient="records"),
             "data_source": _dataset_label(request),
             "thresholds_used": _thresholds_used(request),
+            **results_context,
             **supply})
 
 
@@ -6858,93 +6936,102 @@ def _load_cut_off(net) -> tuple[list[str], float]:
 
 def _n1_sweep(net_copy, current_ts: str, vm_lower: float, vm_upper: float,
               max_line_loading_pct: float, max_trafo_loading_pct: float) -> dict:
-    """Every single outage of an in-service line or transformer, one power
-    flow each, on `net_copy` as prepared (an operating point, maybe a dispatch
-    applied, maybe a branch already out). Returns the counts, the violation
-    rows (each with its `outage_cause`), the outages that did not converge, and
-    the outages that cut load off (`outages_disconnecting_load`: buses and MW) —
-    not limit violations, but not secure either."""
+    """Screen the eligible outages at the prepared operating point."""
     all_violations: list[dict] = []
     outages_with_violations = 0
-    total_tested = 0
-    # Outages after which the power flow did not converge, or the assessment
-    # failed. They used to count as zero violations — i.e. as secure.
     non_converged_outages: list[str] = []
     disconnecting: list[dict] = []
-    live_buses = net_copy.bus.index[net_copy.bus["in_service"].astype(bool)]
+    outage_results: list[dict] = []
+    limit_aware = current_ts == nom.NOMINAL and pf_flow.solver_name(net_copy) == pf_flow.LIMIT_AWARE_SOLVER
+    if limit_aware:
+        candidates, pending = _powerfactory_outage_candidates(net_copy)
+        solver_options = {"solve": pf_flow.solve_limit_aware}
+    else:
+        candidates = {}
+        live_buses = net_copy.bus.index[net_copy.bus["in_service"].astype(bool)]
+        for kind, ends, label in (("line", ("from_bus", "to_bus"), _line_display_name),
+                                  ("trafo", ("hv_bus", "lv_bus"), _trafo_display_name)):
+            table = net_copy[kind]
+            live = table.in_service.astype(bool) & table[ends[0]].isin(live_buses) & table[ends[1]].isin(live_buses)
+            candidates.update({(kind, int(idx)): label(net_copy, int(idx)) for idx in table.index[live]})
+        solver_options = {}
 
-    for el_type, table, ends in (("line", net_copy.line, ("from_bus", "to_bus")),
-                                 ("trafo", net_copy.trafo, ("hv_bus", "lv_bus"))):
-        # A branch already out of service is not a contingency. It used to be
-        # "tested" and then put back *in* service for the rest of the sweep.
-        # Nor is one whose bus is out (an island an earlier outage left, N-1-1).
-        live = table["in_service"].astype(bool) & table[ends[0]].isin(live_buses) & table[ends[1]].isin(live_buses)
-        for idx in table.index[live]:
-            total_tested += 1
-            table.at[idx, "in_service"] = False
-            try:
-                # Beyond solver precision only: a unit holding exactly the band's
-                # edge read as "1.05 p.u. above 1.05" after every outage.
-                df_results_ca, _ = ca.contingency_assessment_single(
-                    net_copy, el_type, idx, current_ts,
-                    vm_lower=vm_lower - _SCREEN_VM_TOL,
-                    vm_upper=vm_upper + _SCREEN_VM_TOL,
-                    max_line_loading_pct=max_line_loading_pct + _SCREEN_LOADING_TOL,
-                    max_trafo_loading_pct=max_trafo_loading_pct + _SCREEN_LOADING_TOL,
-                )
-            except Exception:
-                # One bad outage must not abort the sweep — but it is reported.
-                table.at[idx, "in_service"] = True
-                non_converged_outages.append(
-                    _line_display_name(net_copy, int(idx)) if el_type == "line"
-                    else _trafo_display_name(net_copy, int(idx)))
-                continue
-            converged = getattr(net_copy, "converged", True)
-            lost_buses, lost_mw = _load_cut_off(net_copy) if converged else ([], 0.0)
+    for (kind, idx), name in candidates.items():
+        # The limit-aware solver copies its input before touching any results,
+        # taps or controllers. Only this service flag needs to be restored.
+        table = net_copy[kind]
+        table.at[idx, "in_service"] = False
+        lost_buses, lost_mw = [], 0.0
+        solve_error = None
+        try:
+            if limit_aware:
+                supply = _supply_lost(net_copy, kind, idx)
+                lost_buses = supply.get("unsupplied_buses", [])
+                lost_mw = supply.get("unsupplied_load_mw", 0.0)
+            df_results_ca, solved = ca.contingency_assessment_single(
+                net_copy, kind, idx, current_ts,
+                vm_lower=vm_lower - _SCREEN_VM_TOL,
+                vm_upper=vm_upper + _SCREEN_VM_TOL,
+                max_line_loading_pct=max_line_loading_pct + _SCREEN_LOADING_TOL,
+                max_trafo_loading_pct=max_trafo_loading_pct + _SCREEN_LOADING_TOL,
+                **solver_options,
+            )
+            converged = bool(getattr(solved, "converged", True))
+            if not limit_aware and converged:
+                lost_buses, lost_mw = _load_cut_off(solved)
+        except Exception as exc:
+            # One failed outage must not abort the sweep.
+            converged = False
+            solve_error = str(exc)
+        finally:
             table.at[idx, "in_service"] = True
-            if not converged:
-                non_converged_outages.append(
-                    _line_display_name(net_copy, int(idx)) if el_type == "line"
-                    else _trafo_display_name(net_copy, int(idx)))
-                continue
-            if lost_buses:
-                disconnecting.append({"outage": _line_display_name(net_copy, int(idx)) if el_type == "line"
-                                      else _trafo_display_name(net_copy, int(idx)),
-                                      "buses": lost_buses, "load_mw": lost_mw})
 
-            if isinstance(df_results_ca, list):
-                df_results_ca = pd.DataFrame(df_results_ca)
-            if df_results_ca.empty:
-                continue
+        if lost_mw > 1e-6:
+            disconnecting.append({"outage": name, "buses": lost_buses, "load_mw": lost_mw})
+        if limit_aware:
+            outage_results.append({
+                "element_type": kind, "element_index": idx, "name": name,
+                "converged": converged, "unsupplied_load_mw": lost_mw,
+                "total_violations": len(df_results_ca) if converged else None,
+                **({"powerfactory_slack_result": solved.get("powerfactory_slack_result")} if converged else {}),
+                **({"solve_error": solve_error} if solve_error else {}),
+            })
+        if not converged:
+            non_converged_outages.append(name)
+            continue
 
-            outages_with_violations += 1
-            # Map each violation's raw index to a readable bus/line/trafo name.
-            element_names = []
-            for _, row in df_results_ca.iterrows():
-                v_idx = int(row["violation_element_index"])
-                if row["violation_type"] == "bus_vm_pu":
-                    name = _bus_display_name(net_copy, v_idx)
-                elif row["violation_type"] == "line_loading":
-                    name = _line_display_name(net_copy, v_idx)
-                elif row["violation_type"] == "trafo_loading":
-                    name = _trafo_display_name(net_copy, v_idx)
-                else:
-                    name = f"Element_{v_idx}"
-                element_names.append(name)
+        if isinstance(df_results_ca, list):
+            df_results_ca = pd.DataFrame(df_results_ca)
+        if df_results_ca.empty:
+            continue
 
-            df_results_ca["element_name"] = element_names
-            df_results_ca["timestamp"] = df_results_ca["timestamp"].astype(str)
-            _oc = (_line_display_name(net_copy, int(idx)) if el_type == "line"
-                   else _trafo_display_name(net_copy, int(idx)))
-            df_results_ca["outage_cause"] = _oc
-            if "value" in df_results_ca.columns:
-                df_results_ca["value"] = df_results_ca["value"].round(3)
-            all_violations.extend(df_results_ca.to_dict(orient="records"))
+        outages_with_violations += 1
+        element_names = []
+        for _, row in df_results_ca.iterrows():
+            v_idx = int(row["violation_element_index"])
+            if row["violation_type"] == "bus_vm_pu":
+                element_names.append(_bus_display_name(net_copy, v_idx))
+            elif row["violation_type"] == "line_loading":
+                element_names.append(_line_display_name(net_copy, v_idx))
+            elif row["violation_type"] == "trafo_loading":
+                element_names.append(_trafo_display_name(net_copy, v_idx))
+            else:
+                element_names.append(f"Element_{v_idx}")
+        df_results_ca["element_name"] = element_names
+        df_results_ca["timestamp"] = df_results_ca["timestamp"].astype(str)
+        df_results_ca["outage_cause"] = name
+        if not limit_aware and "value" in df_results_ca.columns:
+            df_results_ca["value"] = df_results_ca["value"].round(3)
+        all_violations.extend(df_results_ca.to_dict(orient="records"))
 
-    return {"total_outages_tested": total_tested, "total_outages_causing_violations": outages_with_violations,
-            "total_violations": len(all_violations), "violations": all_violations,
-            "non_converged_outages": non_converged_outages,
-            "total_outages_disconnecting_load": len(disconnecting), "outages_disconnecting_load": disconnecting}
+    result = {"total_outages_tested": len(candidates), "total_outages_causing_violations": outages_with_violations,
+              "total_violations": len(all_violations), "violations": all_violations,
+              "non_converged_outages": non_converged_outages,
+              "total_outages_disconnecting_load": len(disconnecting), "outages_disconnecting_load": disconnecting}
+    if limit_aware:
+        result.update(load_flow_solver=pf_flow.LIMIT_AWARE_SOLVER, outage_results=outage_results,
+                      untested_generator_outages=pending, coverage_complete=not pending)
+    return result
 
 
 @app.post("/api/contingency/simulate_all")
@@ -6952,19 +7039,17 @@ def _n1_sweep(net_copy, current_ts: str, vm_lower: float, vm_upper: float,
 async def simulate_all_contingencies(request: ContingencySweepRequest):
     """Full N-1 sweep in a single backend call.
 
-    Equivalent to calling ``/api/contingency/simulate`` once per line and
-    once per transformer, but condensed into one HTTP round-trip and
-    one ``deepcopy`` of the base net. This replaces the frontend's
-    40-iteration Python loop, which previously caused a ~6-second stall
-    on the UI every time the user clicked *Simulate All Contingencies*.
+    Equivalent to calling ``/api/contingency/simulate`` for each eligible
+    outage in the selected study, condensed into one HTTP round-trip.
 
     Pipeline
     --------
     1. Deep-copy the base net and apply measurements + load scaling **once**
        (and renewable scaling, then a corrective option if one is named).
-    2. ``_n1_sweep``: for each in-service line and transformer whose buses are
-       in service, switch it out, run the power flow, tag the violations with
-       their ``outage_cause``, note the load the outage cuts off, restore it.
+    2. Switch out each eligible element, run the power flow, and report the
+       violations, failed solves, and load cut off. Nominal PowerFactory
+       studies screen lines and generators. Standard studies screen lines
+       and transformers.
 
     Response shape
     --------------
@@ -6981,9 +7066,8 @@ async def simulate_all_contingencies(request: ContingencySweepRequest):
 
     Notes
     -----
-    * Uses one shared ``net_copy`` and toggles ``in_service`` rather than
-      re-copying per iteration. The CA engine is read-only w.r.t.
-      anything else on the net, so this is safe.
+    * The nominal PowerFactory solver solves a fresh copy for each outage,
+      keeping tap and controller changes local to that outage.
     * An outage whose power flow fails (or whose assessment raises) is listed
       in ``non_converged_outages`` and makes the system not N-1 secure — never
       counted as zero violations.
@@ -7021,13 +7105,14 @@ async def simulate_all_contingencies(request: ContingencySweepRequest):
     all_violations, non_converged_outages = sweep["violations"], sweep["non_converged_outages"]
     total_tested, outages_with_violations = sweep["total_outages_tested"], sweep["total_outages_causing_violations"]
     disconnecting = sweep["outages_disconnecting_load"]
+    coverage_complete = sweep.get("coverage_complete", True)
 
     return {
         "timestamp": current_ts,
         "total_outages_tested": total_tested,
         "total_outages_causing_violations": outages_with_violations,
         "total_violations": len(all_violations),
-        "system_n1_secure": len(all_violations) == 0 and not non_converged_outages and not disconnecting,
+        "system_n1_secure": coverage_complete and not all_violations and not non_converged_outages and not disconnecting,
         "n_non_converged_outages": len(non_converged_outages),
         "non_converged_outages": non_converged_outages,
         # Outages that cut load off: no limit breaks on a bus with no supply, but it is lost.
@@ -7036,6 +7121,8 @@ async def simulate_all_contingencies(request: ContingencySweepRequest):
         "violations": all_violations,
         "data_source": _dataset_label(request),
         "thresholds_used": _thresholds_used(request),
+        **({key: sweep[key] for key in ("load_flow_solver", "outage_results", "coverage_complete",
+                                       "untested_generator_outages")} if "load_flow_solver" in sweep else {}),
         # The corrective option this screen ran with, applied — not the schedule.
         **({"option": screened_with} if screened_with else {}),
     }

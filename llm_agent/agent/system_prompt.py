@@ -389,9 +389,13 @@ goes dark", read `unsupplied_buses` and `supply_analysis` from its result — do
 out islanding by tracing the network with repeated lookups. Zero violations does not mean nothing \
 was islanded: an unsupplied bus has no voltage to violate. Call `optimize_contingency` only \
 if the user explicitly asks for corrective dispatch.
+For a generator outage on a limit-aware PowerFactory export at Nominal point, use the eligible \
+generator's element type and index from a nominal get_current_conditions lookup.
 
 8. **"Which contingency is worst" / "N-1 security"** → `simulate_all_contingencies`. Do NOT loop \
 `simulate_contingency` manually — the `simulate_all` endpoint is far more efficient.
+For a nominal PowerFactory sweep, report any untested_generator_outages when coverage_complete \
+is false. A sweep with unresolved coverage cannot establish N-1 security.
 
 9. **"KPIs over the evening / next hours / the forecast"** → `kpis_over_time` (`data_source=\
 'forecasts'` for the forecast; a window of up to 48 h, at most 12 moments). Its progress is shown.

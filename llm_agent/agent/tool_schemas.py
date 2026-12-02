@@ -250,7 +250,8 @@ _run_rsa = genai.types.FunctionDeclaration(
 _simulate_contingency = genai.types.FunctionDeclaration(
     name="simulate_contingency",
     description=(
-        "Simulate a single N-1 contingency (one line or transformer outage). "
+        "Simulate a single N-1 contingency. For a limit-aware PowerFactory export at Nominal point, "
+        "use a line or an eligible generator. Standard studies cover lines and transformers. "
         "Returns whether the system remains secure and any resulting violations."
     ),
     parameters=genai.types.Schema(
@@ -259,13 +260,14 @@ _simulate_contingency = genai.types.FunctionDeclaration(
             "option": genai.types.Schema(type=genai.types.Type.STRING, description=_OPTION_DESC),
             "element_type": genai.types.Schema(
                 type=genai.types.Type.STRING,
-                description=_ELEMENT_TYPE_DESC,
+                description="'line' or 'trafo' for standard studies; 'line', 'gen', or 'sgen' for nominal PowerFactory studies.",
             ),
             "element_index": genai.types.Schema(
                 type=genai.types.Type.INTEGER,
                 description=(
                     "Zero-based index of the element to take out of service."
-                    " Get it from locate_network_element; never guess it."
+                    " Get branch indices from locate_network_element. For a generator, use the "
+                    "element_type and element_index of its n1_eligible row in the nominal get_current_conditions result. Never guess."
                 ),
             ),
             "load_scaling_factor": genai.types.Schema(
@@ -296,7 +298,9 @@ _simulate_contingency = genai.types.FunctionDeclaration(
 _simulate_all_contingencies = genai.types.FunctionDeclaration(
     name="simulate_all_contingencies",
     description=(
-        "Run a full N-1 security sweep across all lines and transformers. "
+        "Run a full N-1 security sweep. At Nominal point, limit-aware PowerFactory exports "
+        "screen lines and eligible generators and report any untested generator outages. "
+        "Standard studies screen lines and transformers. "
         "Returns whether the system is N-1 secure, total outages tested, "
         "number causing violations, and the full violation table. "
         "Use this when the user asks 'which contingency is worst' or "

@@ -416,8 +416,8 @@ def simulate_contingency(
     """
     POST /api/contingency/simulate
 
-    element_type: "line" or "trafo"
-    element_index: 0-22 for lines, 0-15 for trafos
+    element_type: line or trafo; nominal PowerFactory studies use line, gen, or sgen.
+    element_index: the row index in the selected table.
     vm_upper_pu / vm_lower_pu: voltage violation thresholds in p.u.
     max_line_loading_pct / max_trafo_loading_pct: thermal overload thresholds.
 

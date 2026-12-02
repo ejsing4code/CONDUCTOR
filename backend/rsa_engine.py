@@ -66,6 +66,8 @@ def real_time_security_assessment(
     vm_upper: float = 1.05,
     max_line_loading_pct: float = 90.0,
     max_trafo_loading_pct: float = 90.0,
+    *,
+    solve=None,
 ):
     """
     Perform Real-Time Security Assessment (RSA) on a given pandapower network.
@@ -84,6 +86,8 @@ def real_time_security_assessment(
         Thermal overload threshold for lines in percent (default 90.0).
     max_trafo_loading_pct : float
         Thermal overload threshold for transformers in percent (default 90.0).
+    solve : callable, optional
+        Load-flow solver returning the solved network. Defaults to in-place pandapower.
 
     Returns
     -------
@@ -115,13 +119,16 @@ def real_time_security_assessment(
 
     # -------------------- Step 1: Run Base Case Power Flow Analysis --------------------
     print("[1] Running base case power flow...")
-    try:
-        pp.runpp(net)
-        print("    ✅ Power flow successful.\n")
-    except Exception as e:
-        print("    ❌ Power flow did not converge.")
-        print("    Error:", str(e))
-        return net, results
+    if solve is not None:
+        net = solve(net)
+    else:
+        try:
+            pp.runpp(net)
+        except Exception as e:
+            print("    ❌ Power flow did not converge.")
+            print("    Error:", str(e))
+            return net, results
+    print("    ✅ Power flow successful.\n")
 
     # -------------------- Step 2: Voltage Violation Check --------------------
     print("[2] Checking for voltage violations...")

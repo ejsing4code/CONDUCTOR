@@ -16,6 +16,8 @@ def contingency_assessment_single(
     vm_upper: float = 1.05,
     max_line_loading_pct: float = 90.0,
     max_trafo_loading_pct: float = 90.0,
+    *,
+    solve=None,
 ):
     """
     Perform a single N-1 contingency assessment for a specified network element.
@@ -24,11 +26,11 @@ def contingency_assessment_single(
     ----------
     net : pandapowerNet
         The network with the element already switched out by the caller (it
-        is solved in place).
+        is solved in place by default).
     element : str
-        Type of element to be taken out of service: "line" or "trafo".
+        Type of element taken out of service: "line", "trafo", "gen", or "sgen".
     element_index : int
-        Index of the element (line/trafo) in `net.line` or `net.trafo`.
+        Index in the network table for the element type.
     timestamp : str
         Time label for storing results (e.g., '2025-06-19 15:30:00').
     vm_lower : float
@@ -39,6 +41,8 @@ def contingency_assessment_single(
         Thermal overload threshold for lines in percent (default 90.0).
     max_trafo_loading_pct : float
         Thermal overload threshold for transformers in percent (default 90.0).
+    solve : callable, optional
+        Alternative load-flow solver returning the solved network.
 
     Returns
     -------
@@ -63,11 +67,15 @@ def contingency_assessment_single(
     max_trafo_loading = max_trafo_loading_pct
 
     # Attempt power flow
-    try:
-        pp.runpp(net)
-        pf_converged = True
-    except LoadflowNotConverged:
-        pf_converged = False
+    if solve is not None:
+        net = solve(net)
+        pf_converged = bool(net.converged)
+    else:
+        try:
+            pp.runpp(net)
+            pf_converged = True
+        except LoadflowNotConverged:
+            pf_converged = False
 
     # If PF did not converge → return empty result
     if not pf_converged:
